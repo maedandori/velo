@@ -33,7 +33,7 @@ impl Manager {
             Module::default_for("php","php-cgi.exe","-b\n127.0.0.1:9000"),
             Module::default_for("mysql","bin/mysqld.exe","--port=3306\n--console"),
             Module::default_for("postgresql","bin/postgres.exe","-p\n5432"),
-            Module::default_for("nodejs","node.exe",""),
+            Module::default_for("nodejs","node.exe","-e\nrequire('http').createServer((_,r)=>r.end('VELO Node.js '+process.version)).listen(3000)"),
             Module::default_for("nginx","nginx.exe",""),
             Module::default_for("redis","redis-server.exe","--port\n6379"),
         ];
@@ -76,25 +76,46 @@ impl Manager {
         fs::create_dir_all(&data_dir)?;
 
         let mut extra_args: Vec<String> = Vec::new();
-        if m.name == "mysql" {
+        if m.name == "nodejs" && m.arguments.trim().is_empty() {
+            extra_args.push("-e".into());
+            extra_args.push("require('http').createServer((_,r)=>r.end('VELO Node.js '+process.version)).listen(3000)".into());
+        } else if m.name == "mysql" {
             let datadir_arg = format!("--datadir={}", data_dir.display());
             if !data_dir.join("mysql").exists() {
                 let mut init = Command::new(&exe);
                 init.current_dir(&cwd).args(["--initialize-insecure", &datadir_arg]);
                 #[cfg(windows)] { use std::os::windows::process::CommandExt; init.creation_flags(0x08000000); }
-                let status = init.status()?;
-                if !status.success() { return Err(invalid("MySQL data directory initialization failed")); }
+                let out = init.output()?;
+                if !out.status.success() {
+                    let msg = String::from_utf8_lossy(&out.stderr);
+                    return Err(invalid(&format!("MySQL init failed: {}", msg.lines().last().unwrap_or("unknown error"))));
+                }
             }
             if !m.arguments.contains("--datadir") { extra_args.push(datadir_arg); }
         } else if m.name == "postgresql" {
             let data_str = data_dir.to_string_lossy().into_owned();
             if !data_dir.join("PG_VERSION").exists() {
+                if data_dir.exists() {
+                    let _ = fs::remove_dir_all(&data_dir);
+                    fs::create_dir_all(&data_dir)?;
+                }
                 let initdb = contained(&base, "bin/initdb.exe")?;
-                let mut init = Command::new(initdb);
-                init.current_dir(&cwd).args(["-D", &data_str, "-U", "postgres", "-A", "trust"]);
+                let bin_dir = initdb.parent().unwrap_or(&cwd);
+                let mut init = Command::new(&initdb);
+                init.current_dir(bin_dir).args(["-D", &data_str, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--locale=C"]);
                 #[cfg(windows)] { use std::os::windows::process::CommandExt; init.creation_flags(0x08000000); }
-                let status = init.status()?;
-                if !status.success() { return Err(invalid("PostgreSQL initdb failed")); }
+                let out = init.output()?;
+                let log_path = self.root.join("logs").join("postgresql.log");
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+                    use std::io::Write;
+                    let _ = f.write_all(&out.stdout);
+                    let _ = f.write_all(&out.stderr);
+                }
+                if !out.status.success() {
+                    let msg = String::from_utf8_lossy(&out.stderr);
+                    let detail = msg.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("check logs/postgresql.log");
+                    return Err(invalid(&format!("PostgreSQL initdb failed: {detail}")));
+                }
             }
             if !m.arguments.lines().any(|l| l.trim() == "-D") {
                 extra_args.push("-D".into());
