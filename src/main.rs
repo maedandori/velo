@@ -290,26 +290,6 @@ fn run_db_cli(exe: &std::path::Path, args: &[&str]) -> Result<String, String> {
   .map_err(err)?;
  Ok(())
 }
- let m=s.manager.lock().map_err(err)?;
- let x=m.modules.iter().find(|x|x.name==name).ok_or("Unknown service")?;
- if !runtime::is_installed(&m.root, &x.name, &x.version, &x.executable){
-  return Err(format!("{name} is not installed yet"))
- }
- let base = m.root.join("runtime").join(&x.name).join(&x.version);
- let bin = base.join("bin");
- let mut paths = vec![base.to_string_lossy().into_owned()];
- if bin.is_dir() { paths.push(bin.to_string_lossy().into_owned()); }
- if let Ok(existing) = std::env::var("PATH") { paths.push(existing); }
- let new_path = paths.join(";");
- let projects_dir = m.root.join("projects");
- Command::new("cmd.exe")
-  .args(["/k", &format!("title VELO CLI - {} {}", x.name, x.version)])
-  .env("PATH", new_path)
-  .current_dir(projects_dir)
-  .spawn()
-  .map_err(err)?;
- Ok(())
-}
 #[tauri::command] async fn check_update()->Result<Option<String>,String>{tauri::async_runtime::spawn_blocking(||updater::check().map(|x|x.map(|r|r.tag_name))).await.map_err(err)?}
 #[tauri::command] async fn install_update(s:State<'_,AppState>)->Result<String,String>{
  {let mut m=s.manager.lock().map_err(err)?;m.poll();if (0..m.modules.len()).any(|i|m.running(i)){return Err("Stop all managed services first".into())}if s.updating.swap(true,Ordering::SeqCst){return Err("Update already running".into())}}
