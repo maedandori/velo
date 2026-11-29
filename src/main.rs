@@ -26,10 +26,35 @@ fn err(e: impl std::fmt::Display)->String {e.to_string()}
  let i=m.modules.iter().position(|x|x.name==name).ok_or("Unknown service")?;
  match action.as_str() {"start"=>m.start(i),"stop"=>m.stop(i),"restart"=>m.stop(i).and_then(|_|m.start(i)),_=>return Err("Unknown action".into())}.map_err(err)
 }
-#[tauri::command] fn save_service(s:State<'_,AppState>, module:Module)->Result<(),String>{
+fn sync_port_in_args(m: &mut Module) {
+ let lines: Vec<String> = m.arguments.lines().map(|l| l.to_string()).collect();
+ let mut out = Vec::with_capacity(lines.len());
+ let mut i = 0;
+ while i < lines.len() {
+  let l = &lines[i];
+  if m.name == "php" && l.starts_with("127.0.0.1:") {
+   out.push(format!("127.0.0.1:{}", m.port));
+  } else if m.name == "mysql" && l.starts_with("--port=") {
+   out.push(format!("--port={}", m.port));
+  } else if ((m.name == "postgresql" && l.trim() == "-p") || (m.name == "redis" && l.trim() == "--port")) && i + 1 < lines.len() {
+   out.push(l.clone());
+   out.push(m.port.to_string());
+   i += 2;
+   continue;
+  } else {
+   out.push(l.clone());
+  }
+  i += 1;
+ }
+ m.arguments = out.join("\n");
+}
+#[tauri::command] fn save_service(s:State<'_,AppState>, mut module:Module)->Result<(),String>{
  let mut m=s.manager.lock().map_err(err)?; m.poll(); if s.updating.load(Ordering::SeqCst){return Err("Update in progress".into())}
+ if module.port == 0 { return Err("Invalid port".into()); }
  let i=m.modules.iter().position(|x|x.name==module.name).ok_or("Unknown service")?;
- if m.running(i){return Err("Stop service first".into())} let old=std::mem::replace(&mut m.modules[i],module);
+ if m.running(i){return Err("Stop service first".into())}
+ sync_port_in_args(&mut module);
+ let old=std::mem::replace(&mut m.modules[i],module);
  if let Err(e)=m.save(i){m.modules[i]=old;return Err(err(e))} Ok(())
 }
 #[tauri::command] fn select_version(s:State<'_,AppState>, name:String, version:String)->Result<(),String>{

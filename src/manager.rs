@@ -7,10 +7,40 @@ pub struct Module {
     pub executable: String,
     pub arguments: String,
     pub cwd: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub max_size_mb: Option<u32>,
+}
+pub fn default_port(name: &str) -> u16 {
+    match name {
+        "php" => 9000,
+        "nodejs" => 3000,
+        "mysql" => 3306,
+        "postgresql" => 5432,
+        "nginx" => 80,
+        "redis" => 6379,
+        _ => 8080,
+    }
+}
+pub fn default_max_size_mb(name: &str) -> Option<u32> {
+    match name {
+        "mysql" | "php" => Some(64),
+        "redis" | "postgresql" => Some(256),
+        _ => None,
+    }
 }
 impl Module {
     fn default_for(name: &str, exe: &str, args: &str) -> Self {
-        Self { name: name.into(), version: "manual".into(), executable: exe.into(), arguments: args.into(), cwd: ".".into() }
+        Self {
+            name: name.into(),
+            version: "manual".into(),
+            executable: exe.into(),
+            arguments: args.into(),
+            cwd: ".".into(),
+            port: default_port(name),
+            max_size_mb: default_max_size_mb(name),
+        }
     }
 }
 pub struct Manager {
@@ -33,7 +63,7 @@ impl Manager {
             Module::default_for("php","php-cgi.exe","-b\n127.0.0.1:9000"),
             Module::default_for("mysql","bin/mysqld.exe","--port=3306\n--console"),
             Module::default_for("postgresql","bin/postgres.exe","-p\n5432"),
-            Module::default_for("nodejs","node.exe","-e\nrequire('http').createServer((_,r)=>r.end('VELO Node.js '+process.version)).listen(3000)"),
+            Module::default_for("nodejs","node.exe","-e\nrequire('http').createServer((_,r)=>r.end('VELO Node.js '+process.version)).listen(process.env.PORT||3000)"),
             Module::default_for("nginx","nginx.exe",""),
             Module::default_for("redis","redis-server.exe","--port\n6379"),
         ];
@@ -43,8 +73,10 @@ impl Manager {
             fs::create_dir_all(root.join("runtime").join(&name))?;
             fs::create_dir_all(root.join("data").join(&name))?;
             if config.exists() {
-                let loaded: Module = serde_json::from_slice(&fs::read(config)?).map_err(io::Error::other)?;
+                let mut loaded: Module = serde_json::from_slice(&fs::read(config)?).map_err(io::Error::other)?;
                 if loaded.name != name { return Err(invalid("Module name mismatch")); }
+                if loaded.port == 0 { loaded.port = default_port(&name); }
+                if loaded.max_size_mb.is_none() { loaded.max_size_mb = default_max_size_mb(&name); }
                 *m = loaded;
             }
         }
@@ -76,9 +108,23 @@ impl Manager {
         fs::create_dir_all(&data_dir)?;
 
         let mut extra_args: Vec<String> = Vec::new();
-        if m.name == "nodejs" && m.arguments.trim().is_empty() {
+        let port = if m.port > 0 { m.port } else { default_port(&m.name) };
+        if m.name == "php" {
+            if !m.arguments.contains("-b") {
+                extra_args.push("-b".into());
+                extra_args.push(format!("127.0.0.1:{port}"));
+            }
+            if let Some(mb) = m.max_size_mb.filter(|&v| v > 0) {
+                if !m.arguments.contains("upload_max_filesize") {
+                    extra_args.push("-d".into());
+                    extra_args.push(format!("upload_max_filesize={mb}M"));
+                    extra_args.push("-d".into());
+                    extra_args.push(format!("post_max_size={mb}M"));
+                }
+            }
+        } else if m.name == "nodejs" && m.arguments.trim().is_empty() {
             extra_args.push("-e".into());
-            extra_args.push("require('http').createServer((_,r)=>r.end('VELO Node.js '+process.version)).listen(3000)".into());
+            extra_args.push(format!("require('http').createServer((_,r)=>r.end('VELO Node.js '+process.version)).listen(process.env.PORT||{port})"));
         } else if m.name == "mysql" {
             let datadir_arg = format!("--datadir={}", data_dir.display());
             if !data_dir.join("mysql").exists() {
@@ -92,6 +138,12 @@ impl Manager {
                 }
             }
             if !m.arguments.contains("--datadir") { extra_args.push(datadir_arg); }
+            if !m.arguments.contains("--port") { extra_args.push(format!("--port={port}")); }
+            if let Some(mb) = m.max_size_mb.filter(|&v| v > 0) {
+                if !m.arguments.contains("max-allowed-packet") {
+                    extra_args.push(format!("--max-allowed-packet={mb}M"));
+                }
+            }
         } else if m.name == "postgresql" {
             let data_str = data_dir.to_string_lossy().into_owned();
             if !data_dir.join("PG_VERSION").exists() {
@@ -121,11 +173,33 @@ impl Manager {
                 extra_args.push("-D".into());
                 extra_args.push(data_str);
             }
+            if !m.arguments.lines().any(|l| l.trim() == "-p") {
+                extra_args.push("-p".into());
+                extra_args.push(port.to_string());
+            }
+            if let Some(mb) = m.max_size_mb.filter(|&v| v > 0) {
+                if !m.arguments.contains("max_wal_size") {
+                    extra_args.push("-c".into());
+                    extra_args.push(format!("max_wal_size={mb}MB"));
+                }
+            }
+        } else if m.name == "redis" {
+            if !m.arguments.contains("--port") {
+                extra_args.push("--port".into());
+                extra_args.push(port.to_string());
+            }
+            if let Some(mb) = m.max_size_mb.filter(|&v| v > 0) {
+                if !m.arguments.contains("--maxmemory") {
+                    extra_args.push("--maxmemory".into());
+                    extra_args.push(format!("{mb}mb"));
+                }
+            }
         }
 
         let log = fs::OpenOptions::new().create(true).append(true).open(self.root.join("logs").join(format!("{}.log",m.name)))?;
         let mut cmd = Command::new(exe);
         cmd.current_dir(cwd)
+            .env("PORT", port.to_string())
             .args(m.arguments.lines().filter(|s| !s.is_empty()))
             .args(&extra_args)
             .stdin(Stdio::null())

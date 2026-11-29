@@ -84,6 +84,7 @@ async function act(fn) {
 }
 
 function servicePortText(m) {
+  if (m.port) return m.name === 'php' ? `127.0.0.1:${m.port}` : `Port ${m.port}`;
   const args = m.arguments || '';
   if (m.name === 'php' && args.includes('127.0.0.1:')) {
     const match = args.match(/127\.0\.0\.1:\d+/);
@@ -452,14 +453,22 @@ function render() {
   }
 }
 
+const sizeLimitLabels = {
+  mysql: 'Max Packet Size (MB)',
+  php: 'Max Upload / Post Size (MB)',
+  redis: 'Max Memory Limit (MB)',
+  postgresql: 'Max WAL Size (MB)'
+};
+
 function edit(title, fields, save) {
   $('edit-title').textContent = title;
   $('fields').replaceChildren();
-  for (const [key, value, multi] of fields) {
-    const label = el('label', '', key);
-    const input = el(multi ? 'textarea' : 'input');
+  for (const [key, value, type, labelText] of fields) {
+    const label = el('label', '', labelText || key);
+    const input = el(type === 'textarea' ? 'textarea' : 'input');
     input.name = key;
-    input.value = value;
+    if (type === 'number') input.type = 'number';
+    input.value = value ?? '';
     label.append(input);
     $('fields').append(label);
   }
@@ -468,16 +477,30 @@ function edit(title, fields, save) {
 }
 
 function editService(m) {
-  edit(
-    labels[m.name] + ' settings',
-    [
-      ['version', m.version],
-      ['executable', m.executable],
-      ['arguments', m.arguments, true],
-      ['cwd', m.cwd]
-    ],
-    v => invoke('save_service', { module: { ...m, ...v } })
-  );
+  const fields = [
+    ['port', m.port || 3000, 'number', 'Port'],
+    ['version', m.version, 'text', 'Version'],
+    ['executable', m.executable, 'text', 'Executable'],
+    ['arguments', m.arguments, 'textarea', 'Arguments'],
+    ['cwd', m.cwd, 'text', 'Working Directory']
+  ];
+  if (sizeLimitLabels[m.name]) {
+    fields.splice(1, 0, ['max_size_mb', m.max_size_mb ?? '', 'number', sizeLimitLabels[m.name]]);
+  }
+  edit(labels[m.name] + ' settings', fields, v => {
+    const port = Number(v.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid port');
+    const maxSize = v.max_size_mb !== undefined && v.max_size_mb !== '' ? Number(v.max_size_mb) : null;
+    if (maxSize !== null && (!Number.isInteger(maxSize) || maxSize < 1)) throw Error('Invalid size limit (MB)');
+    return invoke('save_service', {
+      module: {
+        ...m,
+        ...v,
+        port,
+        max_size_mb: maxSize
+      }
+    });
+  });
 }
 
 function editPort(p) {
