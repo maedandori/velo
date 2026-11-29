@@ -1,6 +1,6 @@
 [package]
 name = "velo"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [dependencies]
@@ -13,3 +13,9 @@ semver = "1"
 sha2 = "0.10"
 self-replace = "1"
 tempfile = "3"
+
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+winresource = "0.1"
