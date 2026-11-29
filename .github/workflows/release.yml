@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/release.yml'
+      - 'Cargo.toml'
   workflow_dispatch:
 permissions:
   contents: write
@@ -21,6 +22,8 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
+          Copy-Item target/release/velo.exe velo.exe
+          (Get-FileHash velo.exe -Algorithm SHA256).Hash.ToLower() + "  velo.exe" | Set-Content velo.exe.sha256
           Compress-Archive -Path target/release/velo.exe -DestinationPath velo-windows-x64.zip
           (Get-FileHash velo-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  velo-windows-x64.zip" | Set-Content SHA256SUMS.txt
       - name: Publish preview
@@ -28,11 +31,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "v0.1.0-preview"
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $tag = "v$version-preview"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release already exists; refusing to overwrite."
             exit 0
           }
-          gh release create $tag velo-windows-x64.zip SHA256SUMS.txt --target "${{ github.sha }}" --title "Velo v0.1.0 Preview" --prerelease --notes "Windows preview: native GUI, manual PHP/Node process management, Projects tab and saved local ports. Database adapters, automatic server routing and runtime updates are not yet implemented. Not for production."
+          gh release create $tag velo-windows-x64.zip SHA256SUMS.txt velo.exe velo.exe.sha256 --target "${{ github.sha }}" --title "Velo v$version Preview" --prerelease --notes "Windows preview: native GUI, manual PHP/Node process management, Projects tab, saved local ports and in-app application updates. Database adapters, automatic server routing and runtime updates are not yet implemented. Not for production."
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

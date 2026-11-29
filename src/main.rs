@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod manager;
 mod projects;
+mod updater;
 use eframe::egui;
 use manager::Manager;
 use projects::Projects;
 
-struct App { manager: Manager, message: String, projects: Projects, project_tab: bool }
+struct App { manager: Manager, message: String, projects: Projects, project_tab: bool, update_tab: bool, updater: updater::Updater }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.manager.poll();
@@ -14,9 +15,11 @@ impl eframe::App for App {
             ui.label("Local runtimes · independent configuration");
             ui.label(format!("Root: {}", self.manager.root.display()));
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.project_tab, false, "Servers");
-                ui.selectable_value(&mut self.project_tab, true, "Projects");
+                if ui.selectable_label(!self.project_tab && !self.update_tab, "Servers").clicked() { self.project_tab = false; self.update_tab = false; }
+                if ui.selectable_label(self.project_tab && !self.update_tab, "Projects").clicked() { self.project_tab = true; self.update_tab = false; }
+                if ui.selectable_label(self.update_tab, "Updates").clicked() { self.update_tab = true; }
             });
+            if self.update_tab || self.updater.busy() { let idle = !(0..self.manager.modules.len()).any(|i| self.manager.running(i)); self.updater.ui(ui, idle); return; }
             if self.project_tab { self.projects.ui(ui, &self.manager.root); return; }
             egui::ScrollArea::vertical().show(ui, |ui| {
             for i in 0..self.manager.modules.len() {
@@ -56,5 +59,5 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let root = std::env::current_exe().expect("executable path").parent().expect("parent").to_path_buf();
     let manager = Manager::new(root).expect("initialize Velo");
-    eframe::run_native("Velo", eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([850.0, 780.0]), ..Default::default() }, Box::new(move |_| Ok(Box::new(App { manager, message: String::new(), projects: Projects::default(), project_tab: false }))))
+    eframe::run_native("Velo", eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([850.0, 780.0]), ..Default::default() }, Box::new(move |_| Ok(Box::new(App { manager, message: String::new(), projects: Projects::default(), project_tab: false, update_tab: false, updater: updater::Updater::default() }))))
 }
