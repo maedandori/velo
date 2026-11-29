@@ -1,12 +1,14 @@
 [package]
 name = "velo"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-eframe = "0.31"
+tauri = { version = "2", features = [] }
+sysinfo = "0.33"
+open = "5"
 
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 semver = "1"
@@ -17,5 +19,6 @@ tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
+tauri-build = { version = "2", features = [] }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 winresource = "0.1"
