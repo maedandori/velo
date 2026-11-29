@@ -1,0 +1,38 @@
+name: Release Velo preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: velo-preview-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/velo.exe -DestinationPath velo-windows-x64.zip
+          (Get-FileHash velo-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  velo-windows-x64.zip" | Set-Content SHA256SUMS.txt
+      - name: Publish preview
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v0.1.0-preview"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release already exists; refusing to overwrite."
+            exit 0
+          }
+          gh release create $tag velo-windows-x64.zip SHA256SUMS.txt --target "${{ github.sha }}" --title "Velo v0.1.0 Preview" --prerelease --notes "Windows preview: native GUI, manual PHP/Node process management, Projects tab and saved local ports. Database adapters, automatic server routing and runtime updates are not yet implemented. Not for production."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
