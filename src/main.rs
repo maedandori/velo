@@ -59,5 +59,8 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let root = std::env::current_exe().expect("executable path").parent().expect("parent").to_path_buf();
     let manager = Manager::new(root).expect("initialize Velo");
-    eframe::run_native("Velo", eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([850.0, 780.0]), ..Default::default() }, Box::new(move |_| Ok(Box::new(App { manager, message: String::new(), projects: Projects::default(), project_tab: false, update_tab: false, updater: updater::Updater::default() }))))
+    let pixels = image::load_from_memory(include_bytes!("../assets/velo.png")).expect("embedded icon").into_rgba8();
+    let (width, height) = pixels.dimensions();
+    let icon = egui::IconData { rgba: pixels.into_raw(), width, height };
+    eframe::run_native("Velo", eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([850.0, 780.0]).with_icon(icon), ..Default::default() }, Box::new(move |_| Ok(Box::new(App { manager, message: String::new(), projects: Projects::default(), project_tab: false, update_tab: false, updater: updater::Updater::default() }))))
 }
