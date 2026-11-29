@@ -1,3 +1,3 @@
 # Velo
 
-Windows-first native Rust server manager for PHP, MySQL, PostgreSQL, Node.js, Nginx and Redis. Runtime binaries, configuration and persistent data are separated. Initial development targets local use only; no public administration interface.
+Windows-first modular Rust server manager. Preview: manually install trusted PHP or Node binaries under runtime/<module>/manual next to velo.exe. Configure arguments and click Start. Other service adapters and secure updates are not implemented yet. See docs/architecture.md. Build: cargo build --release.
