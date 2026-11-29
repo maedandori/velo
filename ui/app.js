@@ -10,6 +10,7 @@ let history = { cpu: [], ram: [], ports: [] };
 let noticeTimer;
 let editSave = null;
 let logFilter = '';
+let dbTab = 'mysql';
 const downloading = {};
 const downloadProgress = {};
 const selectedVersions = {};
@@ -123,12 +124,29 @@ async function downloadVersion(name, version, replaceOld = false) {
   }
 }
 
+function formatProgressMeta(name) {
+  const p = downloadProgress[name];
+  if (!p) return 'Connecting...';
+  const dlMb = (p.downloaded / (1024 * 1024)).toFixed(1);
+  if (p.total && p.percent !== null && p.percent !== undefined) {
+    const totMb = (p.total / (1024 * 1024)).toFixed(1);
+    return `${p.percent}% (${dlMb} / ${totMb} MB)`;
+  }
+  return `${dlMb} MB`;
+}
+
 listen('download-progress', event => {
   const p = event.payload;
   if (!p || !p.service) return;
   downloadProgress[p.service] = p;
   const activeBtn = document.querySelector(`[data-dl-btn="${p.service}"]`);
   if (activeBtn) activeBtn.textContent = formatProgressText(p.service);
+  const metaEl = document.querySelector(`[data-dl-meta="${p.service}"]`);
+  if (metaEl) metaEl.textContent = formatProgressMeta(p.service);
+  const fillEl = document.querySelector(`[data-dl-fill="${p.service}"]`);
+  if (fillEl && p.percent !== null && p.percent !== undefined) {
+    fillEl.style.width = `${p.percent}%`;
+  }
 });
 
 function navigation() {
@@ -262,6 +280,24 @@ function serviceRow(s, i) {
   }
 
   row.append(n, p, status, actions);
+  if (isDownloading) {
+    const prog = el('div', 'dl-progress');
+    const meta = el('div', 'dl-progress-meta');
+    const rightMeta = el('span', '', formatProgressMeta(m.name));
+    rightMeta.setAttribute('data-dl-meta', m.name);
+    meta.append(
+      el('span', '', `Downloading ${labels[m.name] || m.name} ${downloading[m.name]}...`),
+      rightMeta
+    );
+    const bar = el('div', 'dl-bar');
+    const fill = el('div', 'dl-fill');
+    fill.setAttribute('data-dl-fill', m.name);
+    const pct = downloadProgress[m.name]?.percent;
+    fill.style.width = (pct !== null && pct !== undefined ? pct : 8) + '%';
+    bar.append(fill);
+    prog.append(meta, bar);
+    row.append(prog);
+  }
   return row;
 }
 
@@ -369,20 +405,124 @@ function render() {
     const metrics = el('div', 'metrics');
     metrics.append(
       metric('CPU Usage (' + (state?.cpu || 0).toFixed(1) + '%)', history.cpu, 100),
-      metric('RAM Usage (' + (state?.ram_mb || 0) + 'MB · system)', history.ram, Math.max(1, ...history.ram) * 1.1),
+      metric('RAM Usage (' + (state?.ram_mb || 0) + 'MB)', history.ram, Math.max(64, ...history.ram) * 1.25),
       metric('Local Ports (' + activePorts + ')', history.ports, 6)
     );
     view.append(metrics, logPanel());
-  } else if (tab === 'Environment' || tab === 'Databases') {
+  } else if (tab === 'Environment') {
     view.append(el('h2', '', tab));
     sorted()
-      .filter(s =>
-        tab === 'Databases'
-          ? ['mysql', 'postgresql', 'redis'].includes(s.module.name)
-          : !['mysql', 'postgresql', 'redis'].includes(s.module.name)
-      )
+      .filter(s => !['mysql', 'postgresql', 'redis'].includes(s.module.name))
       .forEach((s, i) => view.append(serviceRow(s, i)));
     view.append(el('p', 'muted', 'Click Download to install a runtime version in 1 click, or choose an installed version from the dropdown.'));
+  } else if (tab === 'Databases') {
+    view.append(el('h2', '', 'Databases'));
+    const subtabs = el('div', 'subtabs');
+    for (const eng of ['mysql', 'postgresql', 'redis']) {
+      subtabs.append(
+        btn(labels[eng], () => {
+          dbTab = eng;
+          render();
+        }, dbTab === eng ? 'active' : '')
+      );
+    }
+    view.append(subtabs);
+
+    const svc = sorted().find(s => s.module.name === dbTab);
+    const topBar = el('div', 'toolbar db-toolbar');
+    const info = el('div', 'svcname');
+    const [badgeText, badgeBg, badgeFg] = svcIcons[dbTab] || ['DB', '#444', '#fff'];
+    const iconBadge = el('span', 'svc-icon', badgeText);
+    iconBadge.style.background = badgeBg;
+    iconBadge.style.color = badgeFg;
+    info.append(
+      iconBadge,
+      el('strong', '', labels[dbTab]),
+      el('span', 'muted', svc?.installed ? `${svc.module.version} · ${servicePortText(svc.module)}` : 'Not installed'),
+      el('span', 'pill ' + (svc?.running ? 'on' : !svc?.installed ? 'warn' : ''), svc?.running ? 'Active' : !svc?.installed ? 'Not installed' : 'Stopped')
+    );
+
+    const dbActions = el('div', 'actions');
+    if (svc && !svc.installed) {
+      const firstVer = svc.available_versions?.[0]?.version;
+      if (firstVer) {
+        dbActions.append(btn(`Download ${firstVer}`, () => downloadVersion(dbTab, firstVer, false), 'primary', Boolean(downloading[dbTab])));
+      }
+    } else if (svc) {
+      dbActions.append(
+        btn('Start', () => act(() => invoke('control', { name: dbTab, action: 'start' })), 'primary', svc.running),
+        btn('Stop', () => act(() => invoke('control', { name: dbTab, action: 'stop' })), 'danger', !svc.running),
+        btn('Open CLI', () => act(() => invoke('open_cli', { name: dbTab }))),
+        btn('Refresh', render, '', !svc.running)
+      );
+    }
+    topBar.append(info, dbActions);
+    view.append(topBar);
+
+    if (!svc?.installed) {
+      view.append(el('div', 'panel muted', `${labels[dbTab]} is not installed yet. Click Download above to install it.`));
+    } else if (!svc.running) {
+      view.append(el('div', 'panel muted', `${labels[dbTab]} is stopped. Click Start above to manage databases.`));
+    } else {
+      if (dbTab === 'mysql' || dbTab === 'postgresql') {
+        const form = el('form', 'db-form');
+        const input = el('input');
+        input.placeholder = 'New database name (e.g. app_db)';
+        input.required = true;
+        const createBtn = el('button', 'primary', 'Create Database');
+        createBtn.type = 'submit';
+        form.onsubmit = async e => {
+          e.preventDefault();
+          const dbName = input.value.trim();
+          if (!dbName) return;
+          await act(async () => {
+            notify(await invoke('db_create', { engine: dbTab, name: dbName }));
+            render();
+          });
+        };
+        form.append(input, createBtn);
+        view.append(form);
+      } else if (dbTab === 'redis') {
+        const flushRow = el('div', 'db-form');
+        flushRow.append(btn('Flush DB', () => act(async () => {
+          notify(await invoke('db_drop', { engine: 'redis', name: '__FLUSHDB__' }));
+          render();
+        }), 'danger'));
+        view.append(flushRow);
+      }
+
+      const listPanel = el('section', 'panel', 'Loading...');
+      view.append(listPanel);
+      const sysDbs = ['information_schema', 'mysql', 'performance_schema', 'sys', 'postgres'];
+      invoke('db_list', { engine: dbTab })
+        .then(items => {
+          listPanel.replaceChildren();
+          if (!items.length) {
+            listPanel.append(el('p', 'muted', dbTab === 'redis' ? 'No keys in current Redis DB.' : 'No databases found.'));
+            return;
+          }
+          for (const item of items) {
+            const row = el('div', 'db-item');
+            const isSys = dbTab !== 'redis' && sysDbs.includes(item);
+            row.append(
+              el('span', '', (dbTab === 'redis' ? '🔑 ' : '🗄 ') + item),
+              btn(
+                dbTab === 'redis' ? 'Delete' : 'Drop',
+                () => act(async () => {
+                  notify(await invoke('db_drop', { engine: dbTab, name: item }));
+                  render();
+                }),
+                'danger',
+                isSys
+              )
+            );
+            listPanel.append(row);
+          }
+        })
+        .catch(e => {
+          listPanel.textContent = String(e);
+        });
+    }
   } else if (tab === 'Projects') {
     view.append(el('h2', '', 'Projects'), btn('Refresh folders', render));
     const panel = el('section', 'panel', 'Loading…');
@@ -540,7 +680,7 @@ async function refresh() {
       !busy &&
       !$('editor').open &&
       activeTag !== 'SELECT' &&
-      ['Dashboard', 'Environment', 'Databases', 'Logs'].includes(tab)
+      ['Dashboard', 'Environment', 'Logs'].includes(tab)
     ) {
       render();
     }

@@ -84,6 +84,9 @@ impl Manager {
         Ok(Self {root, modules, children})
     }
     pub fn running(&self, i: usize) -> bool { self.children[i].is_some() }
+    pub fn child_pids(&self) -> Vec<u32> {
+        self.children.iter().filter_map(|c| c.as_ref().map(|p| p.id())).collect()
+    }
     pub fn poll(&mut self) {
         for slot in &mut self.children {
             if let Some(child) = slot {

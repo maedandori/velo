@@ -17,8 +17,13 @@ struct AppState { manager: Mutex<Manager>, system: Mutex<sysinfo::System>, updat
   let available_versions = runtime::available_versions(&m.root, &x.name, &x.executable);
   Service{module:x.clone(),running:m.running(i),supported:true,installed,available_versions}
  }).collect();
- let mut sys=s.system.lock().map_err(err)?; sys.refresh_cpu_usage(); sys.refresh_memory();
- Ok(Snapshot{services,cpu:sys.global_cpu_usage(),ram_mb:sys.used_memory()/1024/1024,version:env!("CARGO_PKG_VERSION").into()})
+ let mut pids: Vec<sysinfo::Pid> = m.child_pids().into_iter().map(sysinfo::Pid::from_u32).collect();
+ pids.push(sysinfo::Pid::from_u32(std::process::id()));
+ let mut sys=s.system.lock().map_err(err)?;
+ sys.refresh_cpu_usage();
+ sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
+ let ram_bytes: u64 = pids.iter().filter_map(|pid| sys.process(*pid).map(|p| p.memory())).sum();
+ Ok(Snapshot{services,cpu:sys.global_cpu_usage(),ram_mb:ram_bytes/1024/1024,version:env!("CARGO_PKG_VERSION").into()})
 }
 fn err(e: impl std::fmt::Display)->String {e.to_string()}
 #[tauri::command] fn control(s: State<'_,AppState>, name:String, action:String)->Result<(),String>{
@@ -161,7 +166,130 @@ fn project_data(m:&Manager)->Result<(Vec<String>,BTreeMap<String,u16>),String>{
  }
  Ok(())
 }
+fn valid_db_name(s: &str) -> bool {
+ !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn db_client_cmd(m: &Manager, engine: &str) -> Result<(std::path::PathBuf, u16), String> {
+ let idx = m.modules.iter().position(|x| x.name == engine).ok_or("Unknown database engine")?;
+ let mod_cfg = &m.modules[idx];
+ if !runtime::is_installed(&m.root, &mod_cfg.name, &mod_cfg.version, &mod_cfg.executable) {
+  return Err(format!("{engine} is not installed"));
+ }
+ if !m.running(idx) {
+  return Err(format!("{engine} is not running"));
+ }
+ let base = m.root.join("runtime").join(&mod_cfg.name).join(&mod_cfg.version);
+ let rel = match engine {
+  "mysql" => "bin/mysql.exe",
+  "postgresql" => "bin/psql.exe",
+  "redis" => "redis-cli.exe",
+  _ => return Err("Unsupported database engine".into()),
+ };
+ let exe = base.join(rel);
+ if !exe.is_file() { return Err(format!("Client binary not found: {rel}")); }
+ let port = if mod_cfg.port > 0 { mod_cfg.port } else { manager::default_port(engine) };
+ Ok((exe, port))
+}
+fn run_db_cli(exe: &std::path::Path, args: &[&str]) -> Result<String, String> {
+ let mut cmd = Command::new(exe);
+ if let Some(dir) = exe.parent() { cmd.current_dir(dir); }
+ cmd.args(args);
+ #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+ let out = cmd.output().map_err(err)?;
+ if !out.status.success() {
+  let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+  return Err(if err_msg.is_empty() { "Database command failed".into() } else { err_msg });
+ }
+ Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+#[tauri::command] fn db_list(s:State<'_,AppState>, engine:String)->Result<Vec<String>,String>{
+ let (exe, port) = {
+  let mut m=s.manager.lock().map_err(err)?; m.poll();
+  db_client_cmd(&m, &engine)?
+ };
+ let p = port.to_string();
+ let out = match engine.as_str() {
+  "mysql" => run_db_cli(&exe, &["-h", "127.0.0.1", "-P", &p, "-u", "root", "-N", "-e", "SHOW DATABASES;"])?,
+  "postgresql" => run_db_cli(&exe, &["-h", "127.0.0.1", "-p", &p, "-U", "postgres", "-t", "-A", "-c", "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname;"])?,
+  "redis" => run_db_cli(&exe, &["-h", "127.0.0.1", "-p", &p, "KEYS", "*"])?,
+  _ => return Err("Unsupported database engine".into()),
+ };
+ Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).take(200).collect())
+}
+#[tauri::command] fn db_create(s:State<'_,AppState>, engine:String, name:String)->Result<String,String>{
+ if !valid_db_name(&name) { return Err("Invalid database name (use letters, numbers, _ or -)".into()); }
+ let (exe, port) = {
+  let mut m=s.manager.lock().map_err(err)?; m.poll();
+  db_client_cmd(&m, &engine)?
+ };
+ let p = port.to_string();
+ match engine.as_str() {
+  "mysql" => {
+   let sql = format!("CREATE DATABASE `{name}`;");
+   run_db_cli(&exe, &["-h", "127.0.0.1", "-P", &p, "-u", "root", "-e", &sql])?;
+  }
+  "postgresql" => {
+   let sql = format!("CREATE DATABASE \"{name}\";");
+   run_db_cli(&exe, &["-h", "127.0.0.1", "-p", &p, "-U", "postgres", "-c", &sql])?;
+  }
+  _ => return Err("Create database is only supported for MySQL and PostgreSQL".into()),
+ }
+ Ok(format!("Created database '{name}'"))
+}
+#[tauri::command] fn db_drop(s:State<'_,AppState>, engine:String, name:String)->Result<String,String>{
+ let (exe, port) = {
+  let mut m=s.manager.lock().map_err(err)?; m.poll();
+  db_client_cmd(&m, &engine)?
+ };
+ let p = port.to_string();
+ match engine.as_str() {
+  "mysql" => {
+   if !valid_db_name(&name) { return Err("Invalid database name".into()); }
+   if ["information_schema", "mysql", "performance_schema", "sys"].contains(&name.as_str()) {
+    return Err("Cannot drop system database".into());
+   }
+   let sql = format!("DROP DATABASE `{name}`;");
+   run_db_cli(&exe, &["-h", "127.0.0.1", "-P", &p, "-u", "root", "-e", &sql])?;
+  }
+  "postgresql" => {
+   if !valid_db_name(&name) { return Err("Invalid database name".into()); }
+   if name == "postgres" { return Err("Cannot drop default postgres database".into()); }
+   let sql = format!("DROP DATABASE \"{name}\";");
+   run_db_cli(&exe, &["-h", "127.0.0.1", "-p", &p, "-U", "postgres", "-c", &sql])?;
+  }
+  "redis" => {
+   if name == "__FLUSHDB__" {
+    run_db_cli(&exe, &["-h", "127.0.0.1", "-p", &p, "FLUSHDB"])?;
+    return Ok("Flushed Redis database".into());
+   }
+   run_db_cli(&exe, &["-h", "127.0.0.1", "-p", &p, "DEL", &name])?;
+   return Ok(format!("Deleted key '{name}'"));
+  }
+  _ => return Err("Unsupported database engine".into()),
+ }
+ Ok(format!("Dropped database '{name}'"))
+}
 #[tauri::command] fn open_cli(s:State<'_,AppState>, name:String)->Result<(),String>{
+ let m=s.manager.lock().map_err(err)?;
+ let x=m.modules.iter().find(|x|x.name==name).ok_or("Unknown service")?;
+ if !runtime::is_installed(&m.root, &x.name, &x.version, &x.executable){
+  return Err(format!("{name} is not installed yet"))
+ }
+ let base = m.root.join("runtime").join(&x.name).join(&x.version);
+ let bin = base.join("bin");
+ let mut paths = vec![base.to_string_lossy().into_owned()];
+ if bin.is_dir() { paths.push(bin.to_string_lossy().into_owned()); }
+ if let Ok(existing) = std::env::var("PATH") { paths.push(existing); }
+ let new_path = paths.join(";");
+ let projects_dir = m.root.join("projects");
+ Command::new("cmd.exe")
+  .args(["/k", &format!("title VELO CLI - {} {}", x.name, x.version)])
+  .env("PATH", new_path)
+  .current_dir(projects_dir)
+  .spawn()
+  .map_err(err)?;
+ Ok(())
+}
  let m=s.manager.lock().map_err(err)?;
  let x=m.modules.iter().find(|x|x.name==name).ok_or("Unknown service")?;
  if !runtime::is_installed(&m.root, &x.name, &x.version, &x.executable){
@@ -191,6 +319,6 @@ fn project_data(m:&Manager)->Result<(Vec<String>,BTreeMap<String,u16>),String>{
 fn main(){
  let root=std::env::current_exe().expect("exe").parent().expect("parent").to_path_buf();
  tauri::Builder::default().manage(AppState{manager:Mutex::new(Manager::new(root).expect("initialize Velo")),system:Mutex::new(sysinfo::System::new_all()),updating:AtomicBool::new(false)})
- .invoke_handler(tauri::generate_handler![snapshot,control,save_service,select_version,download_runtime,remove_runtime,projects,set_port,open_project,logs,clear_logs,open_cli,check_update,install_update])
+ .invoke_handler(tauri::generate_handler![snapshot,control,save_service,select_version,download_runtime,remove_runtime,projects,set_port,open_project,logs,clear_logs,open_cli,db_list,db_create,db_drop,check_update,install_update])
  .run(tauri::generate_context!()).expect("run Velo");
 }
