@@ -1,0 +1,152 @@
+name: Cleanup Actions Storage
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview only or delete eligible old artifacts
+        type: choice
+        options:
+          - preview
+          - delete
+        default: preview
+        required: true
+      confirmation:
+        description: Type DELETE only when mode is delete
+        type: string
+        required: false
+        default: ''
+permissions:
+  actions: write
+concurrency:
+  group: cleanup-actions-storage
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ inputs.mode }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+    steps:
+      - name: Preview or remove old completed-run artifacts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+
+          mode = os.environ['MODE']
+          if mode not in ('preview', 'delete') or (mode == 'delete' and os.environ['CONFIRMATION'] != 'DELETE'):
+              raise SystemExit('Select preview, or select delete and type DELETE.')
+          repo = os.environ['GITHUB_REPOSITORY']
+          if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+              raise SystemExit('Invalid repository.')
+          base = 'https://api.github.com/repos/' + repo
+          headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                     'Accept': 'application/vnd.github+json',
+                     'X-GitHub-Api-Version': '2022-11-28'}
+
+          def api(path, method='GET'):
+              req = urllib.request.Request(base + path, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  data = response.read()
+                  return json.loads(data) if data else None
+
+          def timestamp(value):
+              return dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+          def plan(rows, cutoff):
+              live = {a['id']: a for a in rows if not a['expired']}
+              latest, old = {}, []
+              for a in sorted(live.values(), key=lambda a: (timestamp(a['created_at']), a['id']), reverse=True):
+                  if a['name'] not in latest:
+                      latest[a['name']] = a
+                  elif timestamp(a['created_at']) <= cutoff:
+                      old.append(a)
+              return latest, old
+
+          # Verify selection before performing any API mutation.
+          def fixture(i, name, date, expired=False):
+              return {'id': i, 'name': name, 'created_at': date, 'expired': expired}
+          keep, candidates = plan([
+              fixture(1, 'core', '2026-01-01T00:00:00Z'),
+              fixture(2, 'core', '2026-01-02T00:00:00Z'),
+              fixture(3, 'web', '2026-01-01T00:00:00Z'),
+              fixture(4, 'core', '2026-01-03T00:00:00Z', True),
+              fixture(5, 'core', '2026-01-03T00:00:00Z'),
+              fixture(5, 'core', '2026-01-03T00:00:00Z'),
+          ], timestamp('2026-01-02T00:00:00Z'))
+          assert {k: v['id'] for k, v in keep.items()} == {'core': 5, 'web': 3}
+          assert {a['id'] for a in candidates} == {1, 2}
+
+          # Enumerate every page first; never delete from a partial listing.
+          rows, page = [], 1
+          while True:
+              batch = api('/actions/artifacts?per_page=100&page=' + str(page))['artifacts']
+              rows.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+              if page > 1000:
+                  raise SystemExit('Too many pages; nothing deleted.')
+
+          keep, old = plan(rows, dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1))
+          statuses, eligible = {}, []
+          for a in old:
+              run = (a.get('workflow_run') or {}).get('id')
+              if not isinstance(run, int) or run <= 0:
+                  continue
+              if run not in statuses:
+                  try:
+                      statuses[run] = api('/actions/runs/' + str(run))['status']
+                  except urllib.error.HTTPError as e:
+                      if e.code != 404:
+                          raise
+                      statuses[run] = 'unknown'
+              if statuses[run] == 'completed':
+                  eligible.append(a)
+          print('Protected names:', len(keep), 'Eligible:', len(eligible))
+          for a in eligible:
+              print('Candidate:', a['id'], json.dumps(a['name']), a['size_in_bytes'], 'bytes')
+          estimated = sum(a['size_in_bytes'] for a in eligible)
+          removed = released = failures = 0
+          if mode == 'delete':
+              for a in eligible:
+                  # Check retained artifact and run status again before deletion.
+                  try:
+                      retained = api('/actions/artifacts/' + str(keep[a['name']]['id']))
+                      if retained['expired']:
+                          continue
+                      if api('/actions/runs/' + str(a['workflow_run']['id']))['status'] != 'completed':
+                          continue
+                      api('/actions/artifacts/' + str(a['id']), 'DELETE')
+                      removed += 1
+                      released += a['size_in_bytes']
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          print('Skipped missing artifact/run:', a['id'])
+                          continue
+                      failures += 1
+                      print('Deletion stopped after HTTP error:', e.code)
+                      break
+          summary = (f'## Actions storage cleanup: {mode}\n\n'
+                     f'- Latest names protected: {len(keep)}\n'
+                     f'- Eligible completed-run artifacts: {len(eligible)}\n'
+                     f'- Estimated reclaimable: {estimated:,} bytes ({estimated / 1e6:.2f} MB)\n'
+                     f'- Deleted: {removed}\n'
+                     f'- Removed artifact size: {released:,} bytes ({released / 1e6:.2f} MB)\n'
+                     f'- Errors: {failures}\n\n'
+                     'Releases, source, workflow runs and caches untouched. '
+                     'Normal artifact expiration still applies. Billing usage may not immediately decrease.\n')
+          print(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(summary)
+          if failures:
+              raise SystemExit(1)
+          PY
